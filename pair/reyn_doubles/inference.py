@@ -342,7 +342,7 @@ class Doubles:
         rows = torch.as_tensor(self.view_rows, device=self.device)
         mine = tree_map(lambda value: value.index_select(0, rows), tree)
         command = self.command_ids().repeat_interleave(2)
-        reset = torch.full((4,), self._first, dtype=torch.bool, device=self.device)
+        reset = torch.ones(4, dtype=torch.bool, device=self.device) if self._first else None
         step = self.step_views(
             mine,
             feature_tensor,

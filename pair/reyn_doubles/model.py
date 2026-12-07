@@ -48,26 +48,15 @@ class KVCache:
         self.next_position[reset] = 0
 
 
-def _chronological_cache_layer(
-    cache: KVCache, layer_index: int, lengths: torch.Tensor, next_write: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if not 0 <= layer_index < cache.n_layers:
-        raise IndexError("cache layer index out of range")
-    batch = cache.batch_size
-    capacity = cache.capacity
-    keys = cache.keys.new_zeros((batch, capacity, cache.keys.shape[3], cache.keys.shape[4]))
-    values = cache.values.new_zeros(keys.shape)
-    valid = torch.zeros((batch, capacity), dtype=torch.bool, device=cache.keys.device)
-    for batch_index in range(batch):
-        length = int(lengths[batch_index].item())
-        if length == 0:
-            continue
-        start = (int(next_write[batch_index].item()) - length) % capacity
-        indices = (torch.arange(length, device=cache.keys.device) + start) % capacity
-        keys[batch_index, :length] = cache.keys[layer_index, batch_index, indices]
-        values[batch_index, :length] = cache.values[layer_index, batch_index, indices]
-        valid[batch_index, :length] = True
-    return (keys, values, valid)
+def _ring_valid_mask(
+    lengths: torch.Tensor,
+    next_write: torch.Tensor,
+    capacity: int,
+    slot_indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    slots = torch.arange(capacity, device=lengths.device) if slot_indices is None else slot_indices
+    start = torch.remainder(next_write - lengths, capacity)
+    return torch.remainder(slots[None, :] - start[:, None], capacity) < lengths[:, None]
 
 
 class RMSNorm(nn.Module):
@@ -137,11 +126,20 @@ def _autocast_context(device: torch.device, dtype: torch.dtype) -> contextlib.Ab
 def _controller_labels(codec: CustomV1Codec, value: ControllerLabels) -> ControllerLabels:
     if value.buttons.shape != value.main_stick.shape:
         raise ValueError("controller label component shapes must match")
-    for name, labels, size in zip(codec.component_order, value.values(), codec.vocabulary_sizes, strict=True):
+    for name, labels in zip(codec.component_order, value.values(), strict=True):
         if labels.is_floating_point() or labels.is_complex():
             raise TypeError(f"{name} labels must have integer dtype")
-        if bool(((labels < 0) | (labels >= size)).any()):
-            raise ValueError(f"{name} labels must be in [0, {size})")
+    b_size, s_size = codec.vocabulary_sizes
+    invalid = (
+        ((value.buttons < 0) | (value.buttons >= b_size)).any()
+        | ((value.main_stick < 0) | (value.main_stick >= s_size)).any()
+    )
+    if bool(invalid):
+        for name, labels, size in zip(
+            codec.component_order, value.values(), codec.vocabulary_sizes, strict=True
+        ):
+            if bool(((labels < 0) | (labels >= size)).any()):
+                raise ValueError(f"{name} labels must be in [0, {size})")
     return ControllerLabels(value.buttons.long(), value.main_stick.long())
 
 
@@ -198,7 +196,7 @@ class SlippiEncoder(nn.Module):
     def _scaled_float(value: torch.Tensor, scale: float) -> torch.Tensor:
         return (value.float() * scale).clamp(-10.0, 10.0).unsqueeze(-1)
 
-    def _embed_player_or_nana(self, player: Any, *, nana: bool) -> torch.Tensor:
+    def _embed_player_or_nana(self, player: Any, *, nana: bool, validate: bool = True) -> torch.Tensor:
         percent = player["percent"].long()
         percent = torch.remainder(percent, 1 << 16)
         facing_raw = player["facing"]
@@ -210,11 +208,12 @@ class SlippiEncoder(nn.Module):
         action = player["action"].long().clamp(0, self.ACTION_SIZE - 1)
         invulnerable = player["invulnerable"].bool()
         character = player["character"].long()
-        if bool(((character < 0) | (character >= self.CHARACTER_SIZE)).any()):
-            raise ValueError("character index is outside the upstream [0, 33) vocabulary")
         jumps = player["jumps_left"].long()
-        if bool(((jumps < 0) | (jumps >= self.JUMPS_SIZE)).any()):
-            raise ValueError("jumps_left is outside the upstream [0, 7) vocabulary")
+        if validate:
+            if bool(((character < 0) | (character >= self.CHARACTER_SIZE)).any()):
+                raise ValueError("character index is outside the upstream [0, 33) vocabulary")
+            if bool(((jumps < 0) | (jumps >= self.JUMPS_SIZE)).any()):
+                raise ValueError("jumps_left is outside the upstream [0, 7) vocabulary")
         shield = player["shield_strength"]
         on_ground = player["on_ground"].bool()
         action_embed = self.action_embedding(action)
@@ -238,11 +237,11 @@ class SlippiEncoder(nn.Module):
             parts.append(exists.float().unsqueeze(-1))
         return torch.cat([part.float() for part in parts], dim=-1)
 
-    def _embed_player(self, player: Mapping[str, Any]) -> torch.Tensor:
+    def _embed_player(self, player: Mapping[str, Any], *, validate: bool = True) -> torch.Tensor:
         return torch.cat(
             (
-                self._embed_player_or_nana(player, nana=False),
-                self._embed_player_or_nana(player["nana"], nana=True),
+                self._embed_player_or_nana(player, nana=False, validate=validate),
+                self._embed_player_or_nana(player["nana"], nana=True, validate=validate),
             ),
             dim=-1,
         )
@@ -286,12 +285,31 @@ class SlippiEncoder(nn.Module):
     def forward(self, game_state_t: Mapping[str, Any], controller_t: ControllerLabels) -> torch.Tensor:
         labels = _controller_labels(self.codec, controller_t)
         stage = game_state_t["stage"].long()
-        if bool(((stage < 0) | (stage >= self.STAGE_SIZE)).any()):
-            raise ValueError("stage is invalid for the 64-way vocabulary")
+        p0, p1 = game_state_t["p0"], game_state_t["p1"]
+        actors = (p0, p0["nana"], p1, p1["nana"])
+        invalid = ((stage < 0) | (stage >= self.STAGE_SIZE)).any()
+        for actor in actors:
+            ch = actor["character"].long()
+            jp = actor["jumps_left"].long()
+            invalid = (
+                invalid
+                | ((ch < 0) | (ch >= self.CHARACTER_SIZE)).any()
+                | ((jp < 0) | (jp >= self.JUMPS_SIZE)).any()
+            )
+        if bool(invalid):
+            if bool(((stage < 0) | (stage >= self.STAGE_SIZE)).any()):
+                raise ValueError("stage is invalid for the 64-way vocabulary")
+            for actor in actors:
+                ch = actor["character"].long()
+                if bool(((ch < 0) | (ch >= self.CHARACTER_SIZE)).any()):
+                    raise ValueError("character index is outside the upstream [0, 33) vocabulary")
+                jp = actor["jumps_left"].long()
+                if bool(((jp < 0) | (jp >= self.JUMPS_SIZE)).any()):
+                    raise ValueError("jumps_left is outside the upstream [0, 7) vocabulary")
         randall, fod = (game_state_t["randall"], game_state_t["fod_platforms"])
         parts = [
-            self._embed_player(game_state_t["p0"]),
-            self._embed_player(game_state_t["p1"]),
+            self._embed_player(p0, validate=False),
+            self._embed_player(p1, validate=False),
             F.one_hot(stage, self.STAGE_SIZE).float(),
             self._scaled_float(randall["x"], 0.05),
             self._scaled_float(randall["y"], 0.05),
@@ -323,6 +341,7 @@ class GroupedQueryCausalAttention(nn.Module):
         self.q_norm = RMSNorm(config.head_dim, config.norm_eps, n_heads=config.n_heads)
         self.k_norm = RMSNorm(config.head_dim, config.norm_eps, n_heads=config.n_kv_heads)
         self.rope = RotaryEmbedding(config.head_dim, config.rope_theta)
+        self._use_gqa_sdpa: bool | None = None
 
     def _project(
         self, inputs: torch.Tensor, positions: torch.Tensor
@@ -350,20 +369,24 @@ class GroupedQueryCausalAttention(nn.Module):
             return F.scaled_dot_product_attention(
                 queries, keys, values, attn_mask=attention_mask, dropout_p=dropout, is_causal=is_causal
             )
-        try:
-            return F.scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                attn_mask=attention_mask,
-                dropout_p=dropout,
-                is_causal=is_causal,
-                enable_gqa=True,
-            )
-        except (TypeError, RuntimeError) as error:
-            message = str(error).lower()
-            if not any(word in message for word in ("gqa", "head", "enable_gqa")):
-                raise
+        if self._use_gqa_sdpa is not False:
+            try:
+                output = F.scaled_dot_product_attention(
+                    queries,
+                    keys,
+                    values,
+                    attn_mask=attention_mask,
+                    dropout_p=dropout,
+                    is_causal=is_causal,
+                    enable_gqa=True,
+                )
+                self._use_gqa_sdpa = True
+                return output
+            except (TypeError, RuntimeError) as error:
+                message = str(error).lower()
+                if not any(word in message for word in ("gqa", "head", "enable_gqa")):
+                    raise
+                self._use_gqa_sdpa = False
         keys = keys.repeat_interleave(self.groups, dim=1)
         values = values.repeat_interleave(self.groups, dim=1)
         return F.scaled_dot_product_attention(
@@ -384,36 +407,41 @@ class GroupedQueryCausalAttention(nn.Module):
         positions: torch.Tensor,
         cache: KVCache,
         valid_mask: torch.Tensor,
+        *,
+        batch_indices: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if normalized_inputs.shape[1] != 1:
             raise ValueError("cached attention accepts exactly one frame")
+        if not 0 <= self.layer_index < cache.n_layers:
+            raise IndexError("cache layer index out of range")
         queries, keys, values = self._project(normalized_inputs, positions)
         valid = valid_mask.to(device=cache.keys.device, dtype=torch.bool)
-        for batch_index in range(cache.batch_size):
-            if not bool(valid[batch_index]):
-                continue
-            write = int(cache.write_position[batch_index].item())
-            cache.keys[self.layer_index, batch_index, write] = (
-                keys[batch_index, :, 0].detach().to(cache.keys.dtype)
+        rows = (
+            torch.arange(cache.batch_size, device=cache.keys.device)
+            if batch_indices is None
+            else batch_indices
+        )
+        write_pos = cache.write_position
+        layer_k = cache.keys[self.layer_index]
+        layer_v = cache.values[self.layer_index]
+        new_k = keys[:, :, 0].detach().to(cache.keys.dtype)
+        new_v = values[:, :, 0].detach().to(cache.values.dtype)
+        mask_write = valid[:, None, None]
+        layer_k[rows, write_pos] = torch.where(mask_write, new_k, layer_k[rows, write_pos])
+        layer_v[rows, write_pos] = torch.where(mask_write, new_v, layer_v[rows, write_pos])
+        if attention_mask is None:
+            lengths = torch.minimum(
+                cache.valid_length + valid.long(), torch.full_like(cache.valid_length, cache.capacity)
             )
-            cache.values[self.layer_index, batch_index, write] = (
-                values[batch_index, :, 0].detach().to(cache.values.dtype)
-            )
-        lengths = torch.minimum(
-            cache.valid_length + valid.long(), torch.full_like(cache.valid_length, cache.capacity)
-        )
-        next_write = torch.where(
-            valid, torch.remainder(cache.write_position + 1, cache.capacity), cache.write_position
-        )
-        chronological_k, chronological_v, key_valid = _chronological_cache_layer(
-            cache, self.layer_index, lengths, next_write
-        )
-        chronological_k = chronological_k.permute(0, 2, 1, 3).to(queries.dtype)
-        chronological_v = chronological_v.permute(0, 2, 1, 3).to(queries.dtype)
-        mask = key_valid[:, None, None, :] & valid[:, None, None, None]
-        head_output = self._sdpa(
-            queries, chronological_k, chronological_v, attention_mask=mask, is_causal=False
-        )
+            next_write = torch.where(valid, torch.remainder(write_pos + 1, cache.capacity), write_pos)
+            key_valid = _ring_valid_mask(lengths, next_write, cache.capacity)
+            mask = key_valid[:, None, None, :] & valid[:, None, None, None]
+        else:
+            mask = attention_mask
+        cached_k = layer_k.transpose(1, 2).to(queries.dtype)
+        cached_v = layer_v.transpose(1, 2).to(queries.dtype)
+        head_output = self._sdpa(queries, cached_k, cached_v, attention_mask=mask, is_causal=False)
         head_output = torch.where(valid[:, None, None, None], head_output, 0.0)
         return self._apply_output_gate(head_output, normalized_inputs)
 
@@ -475,6 +503,10 @@ class CausalTransformer(nn.Module):
         )
         self.output_residual = FullAttentionResidual(config.d_model, config.norm_eps)
         self.final_norm = RMSNorm(config.d_model, config.norm_eps)
+        self._slot_indices: torch.Tensor
+        self.register_buffer(
+            "_slot_indices", torch.arange(config.context_length, dtype=torch.long), persistent=False
+        )
 
     def init_cache(
         self, batch_size: int, *, device: torch.device | str | None = None, dtype: torch.dtype | None = None
@@ -519,31 +551,62 @@ class CausalTransformer(nn.Module):
                 raise ValueError(f"cache {name} must have shape [B] on the input device")
             if tensor.dtype != torch.long:
                 raise TypeError(f"cache {name} must have torch.long dtype")
-        if bool(((cache.valid_length < 0) | (cache.valid_length > cache.capacity)).any()):
-            raise ValueError("cache valid_length is outside [0, capacity]")
-        if bool(((cache.write_position < 0) | (cache.write_position >= cache.capacity)).any()):
-            raise ValueError("cache write_position is outside [0, capacity)")
-        if bool((cache.next_position < 0).any()):
-            raise ValueError("cache next_position must be non-negative")
+        invalid = (
+            ((cache.valid_length < 0) | (cache.valid_length > cache.capacity)).any()
+            | ((cache.write_position < 0) | (cache.write_position >= cache.capacity)).any()
+            | (cache.next_position < 0).any()
+        )
+        if bool(invalid):
+            if bool(((cache.valid_length < 0) | (cache.valid_length > cache.capacity)).any()):
+                raise ValueError("cache valid_length is outside [0, capacity]")
+            if bool(((cache.write_position < 0) | (cache.write_position >= cache.capacity)).any()):
+                raise ValueError("cache write_position is outside [0, capacity)")
+            if bool((cache.next_position < 0).any()):
+                raise ValueError("cache next_position must be non-negative")
 
     @staticmethod
     def _ffn_transform(layer: TransformerBlock, inputs: torch.Tensor) -> torch.Tensor:
         return layer.feed_forward(layer.ffn_norm(inputs))
 
     def _cached_frame(
-        self, encoded_frame: torch.Tensor, cache: KVCache, reset_mask: torch.Tensor, valid_mask: torch.Tensor
+        self,
+        encoded_frame: torch.Tensor,
+        cache: KVCache,
+        reset_mask: torch.Tensor | None,
+        valid_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, KVCache]:
-        cache.reset_slots(reset_mask)
+        if reset_mask is not None:
+            cache.reset_slots(reset_mask)
         positions = cache.next_position[:, None]
         projected = self.input_projection(encoded_frame).unsqueeze(1)
         valid = valid_mask.to(device=encoded_frame.device, dtype=torch.bool)
+        valid_long = valid.long()
+        lengths = torch.minimum(
+            cache.valid_length + valid_long, torch.full_like(cache.valid_length, cache.capacity)
+        )
+        next_write = torch.where(
+            valid, torch.remainder(cache.write_position + 1, cache.capacity), cache.write_position
+        )
+        slot_indices = (
+            self._slot_indices
+            if self._slot_indices.device == cache.keys.device
+            else self._slot_indices.to(cache.keys.device)
+        )
+        key_valid = _ring_valid_mask(lengths, next_write, cache.capacity, slot_indices)
+        attention_mask = key_valid[:, None, None, :] & valid[:, None, None, None]
+        batch_indices = torch.arange(cache.batch_size, device=cache.keys.device)
         values: list[torch.Tensor] = [projected]
         for layer in cast(Sequence[TransformerBlock], self.layers):
             if layer.attention_residual is None or layer.ffn_residual is None:
                 raise RuntimeError("full_attnres layer is missing its depth reads")
             attention_input = layer.attention_residual(values)
             attention_output = layer.attention.forward_cached(
-                layer.attention_norm(attention_input), positions, cache, valid
+                layer.attention_norm(attention_input),
+                positions,
+                cache,
+                valid,
+                batch_indices=batch_indices,
+                attention_mask=attention_mask,
             )
             values.append(attention_output)
             ffn_input = layer.ffn_residual(values)
@@ -553,17 +616,9 @@ class CausalTransformer(nn.Module):
         hidden = self.output_residual(values)
         hidden = self.final_norm(hidden).squeeze(1)
         hidden = torch.where(valid.unsqueeze(-1), hidden, 0.0)
-        cache.valid_length.copy_(
-            torch.minimum(
-                cache.valid_length + valid.long(), torch.full_like(cache.valid_length, cache.capacity)
-            )
-        )
-        cache.write_position.copy_(
-            torch.where(
-                valid, torch.remainder(cache.write_position + 1, cache.capacity), cache.write_position
-            )
-        )
-        cache.next_position.add_(valid.long())
+        cache.valid_length.copy_(lengths)
+        cache.write_position.copy_(next_write)
+        cache.next_position.add_(valid_long)
         return (hidden, cache)
 
     def step(
@@ -575,13 +630,11 @@ class CausalTransformer(nn.Module):
         self._validate_cache(cache, batch, encoded_frame.device)
         if self.training and torch.is_grad_enabled():
             raise RuntimeError("the rolling KV cache is inference-only; call eval() or no_grad()")
-        reset = (
-            torch.zeros(batch, dtype=torch.bool, device=encoded_frame.device)
-            if reset_mask is None
-            else reset_mask.to(device=encoded_frame.device, dtype=torch.bool)
-        )
-        if reset.shape != (batch,):
-            raise ValueError("reset_mask must have shape [B]")
+        reset: torch.Tensor | None = None
+        if reset_mask is not None:
+            reset = reset_mask.to(device=encoded_frame.device, dtype=torch.bool)
+            if reset.shape != (batch,):
+                raise ValueError("reset_mask must have shape [B]")
         valid = torch.ones(batch, dtype=torch.bool, device=encoded_frame.device)
         with _autocast_context(encoded_frame.device, self.config.torch_compute_dtype):
             return self._cached_frame(encoded_frame, cache, reset, valid)

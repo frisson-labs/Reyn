@@ -174,8 +174,7 @@ class _PolarStickCodec(nn.Module):
         offsets = self._at(self.offset_table, radius_bucket)
         return offsets[radius_bucket] + angle_bucket
 
-    def decode(self, labels: Tensor) -> StickState:
-        labels = _integer_labels(labels, self.num_labels, "stick")
+    def _decode_validated(self, labels: Tensor) -> StickState:
         label_to_radius = self._at(self.label_to_radius, labels)
         radius_table = self._at(self.radius_table, labels)
         angle_table = self._at(self.angle_table, labels)
@@ -189,16 +188,21 @@ class _PolarStickCodec(nn.Module):
             y=((raw_y + _RAW_AXIS_RADIUS) / _RAW_AXIS_SPACING).float(),
         )
 
+    def decode(self, labels: Tensor) -> StickState:
+        return self._decode_validated(_integer_labels(labels, self.num_labels, "stick"))
 
-def _integer_labels(labels: Any, vocab_size: int, component: str) -> Tensor:
+
+def _as_integer_tensor(labels: Any, component: str) -> Tensor:
     tensor = torch.as_tensor(labels)
     if tensor.is_floating_point() or tensor.is_complex():
         if tensor.is_floating_point() and torch.equal(tensor, tensor.round()):
-            tensor = tensor.long()
-        else:
-            raise TypeError(f"{component} labels must be integer-valued")
-    else:
-        tensor = tensor.long()
+            return tensor.long()
+        raise TypeError(f"{component} labels must be integer-valued")
+    return tensor.long()
+
+
+def _integer_labels(labels: Any, vocab_size: int, component: str) -> Tensor:
+    tensor = _as_integer_tensor(labels, component)
     if ((tensor < 0) | (tensor >= vocab_size)).any():
         minimum = tensor.min().item() if tensor.numel() else None
         maximum = tensor.max().item() if tensor.numel() else None
@@ -223,6 +227,10 @@ class CustomV1Codec(nn.Module):
         button_vocab = math.prod(self._button_axis_sizes)
         self._vocab_sizes = MappingProxyType(
             {"buttons": button_vocab, "main_stick": self.main_stick.num_labels}
+        )
+        self._shoulder_values: Tensor
+        self.register_buffer(
+            "_shoulder_values", torch.tensor(_SHOULDER_VALUES, dtype=torch.float32), persistent=False
         )
 
     @property
@@ -253,10 +261,18 @@ class CustomV1Codec(nn.Module):
         return ControllerLabels(buttons=label.long(), main_stick=main_stick.long())
 
     def _coerce_labels(self, labels: ControllerLabels) -> ControllerLabels:
-        buttons = _integer_labels(labels.buttons, self._vocab_sizes["buttons"], "buttons")
-        main_stick = _integer_labels(labels.main_stick, self._vocab_sizes["main_stick"], "main_stick")
+        buttons = _as_integer_tensor(labels.buttons, "buttons")
+        main_stick = _as_integer_tensor(labels.main_stick, "main_stick")
         if buttons.shape != main_stick.shape or buttons.device != main_stick.device:
             raise ValueError("action labels must have matching shapes and devices")
+        b_size = self._vocab_sizes["buttons"]
+        s_size = self._vocab_sizes["main_stick"]
+        invalid = (
+            ((buttons < 0) | (buttons >= b_size)).any() | ((main_stick < 0) | (main_stick >= s_size)).any()
+        )
+        if bool(invalid):
+            _integer_labels(buttons, b_size, "buttons")
+            _integer_labels(main_stick, s_size, "main_stick")
         return ControllerLabels(buttons, main_stick)
 
     def decode(self, labels: ControllerLabels) -> ControllerState:
@@ -275,10 +291,14 @@ class CustomV1Codec(nn.Module):
         z = z_a_shoulder == 6
         a = torch.where(z, torch.ones_like(z), torch.div(z_a_shoulder, 3, rounding_mode="floor").bool())
         shoulder_bucket = torch.where(z, torch.ones_like(z_a_shoulder), torch.remainder(z_a_shoulder, 3))
-        shoulder_values = torch.tensor(_SHOULDER_VALUES, dtype=torch.float32, device=button_label.device)
+        shoulder_values = (
+            self._shoulder_values
+            if self._shoulder_values.device == button_label.device
+            else self._shoulder_values.to(button_label.device)
+        )
         return ControllerState(
-            main_stick=self.main_stick.decode(labels.main_stick),
-            c_stick=self.c_stick.decode(c_stick_label),
+            main_stick=self.main_stick._decode_validated(labels.main_stick),
+            c_stick=self.c_stick._decode_validated(c_stick_label),
             shoulder=shoulder_values[shoulder_bucket],
             buttons=ButtonState(
                 A=a.bool(),
