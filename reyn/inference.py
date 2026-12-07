@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +89,8 @@ class Reyn:
     _first: bool
     _generator: torch.Generator
     _taunt_generator: torch.Generator
+    _command_tensor: torch.Tensor
+    _command_value: int
 
     def __init__(self) -> None:
         raise TypeError("Use Reyn.load(model_dir)")
@@ -172,6 +175,8 @@ class Reyn:
         self.cache = self.trunk.backbone.init_cache(1, device=self.device, dtype=self.trunk.config.torch_cache_dtype)
         self.previous = neutral_labels((1,), device=self.device)
         self._first = True
+        self._command_value = -1
+        self._command_tensor = torch.tensor([-1], dtype=torch.long, device=self.device)
         if seed is not None:
             self._seed = int(seed)
         self._generator = torch.Generator(device=self.device).manual_seed(self._seed)
@@ -227,7 +232,7 @@ class Reyn:
         temperature: float = 1.0,
     ) -> Action:
         """Predict one action from model tensors, optionally setting a new language phrase."""
-        if not torch.isfinite(torch.tensor(temperature)) or temperature <= 0:
+        if not math.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and positive")
         tree = prepare_input(frame, self.device)
         model_id = int(tree["p0"]["character"][0])
@@ -242,8 +247,11 @@ class Reyn:
             except KeyError:
                 stage = None
             self.say(phrase, stage=stage)
-        command = torch.tensor([self.current], dtype=torch.long, device=self.device)
-        reset = torch.tensor([self._first], dtype=torch.bool, device=self.device)
+        if self.current != self._command_value:
+            self._command_value = self.current
+            self._command_tensor = torch.tensor([self.current], dtype=torch.long, device=self.device)
+        command = self._command_tensor
+        reset = torch.ones(1, dtype=torch.bool, device=self.device) if self._first else None
         facts = state_features(tree)
         with _autocast_context(self.device, self.trunk.config.torch_compute_dtype):
             encoded = self.trunk.encoder(tree, self.previous)
@@ -256,7 +264,8 @@ class Reyn:
                 conditioned, self.previous, temperature=temperature, generator=self._generator
             )
         controller = self.trunk.codec.decode(output.labels).as_packed_tensor()
-        if bool(self.taunt.active(command).any()):
+        previous = output.labels
+        if self.taunt.enables((self.current,)):
             row = torch.cat((hidden, facts.to(hidden.dtype)), dim=-1)
             logits = self.taunt(row, command)
             pressed = draw(logits, self.taunt.active(command), self._taunt_generator).to(self.device)
@@ -265,6 +274,7 @@ class Reyn:
                 controller[pressed] = 0
                 controller[pressed, :4] = 0.5
                 controller[pressed, 12] = 1
+                previous = self.trunk.codec.encode(controller)
         self._first = False
-        self.previous = self.trunk.codec.encode(controller)
+        self.previous = previous
         return Action(controller, output.labels, {name: value.float() for name, value in output.logits.items()})

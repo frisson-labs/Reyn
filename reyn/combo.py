@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,7 @@ class Combo:
     _generator: torch.Generator
     _seed: int
     _first: torch.Tensor
+    _first_pending: bool
 
     def __init__(self) -> None:
         raise TypeError("Use Combo.load(model_dir)")
@@ -149,6 +151,7 @@ class Combo:
         self.cache = self.trunk.backbone.init_cache(2, device=self.device)
         self.previous = neutral_labels((2,), device=self.device)
         self._first = torch.ones(2, dtype=torch.bool, device=self.device)
+        self._first_pending = True
 
     def example_input(self) -> tuple[dict[str, Any], torch.Tensor]:
         """Synthetic two-row tensors illustrating the input contract, not meaningful gameplay inputs."""
@@ -185,22 +188,26 @@ class Combo:
         temperature: float = 1.0,
     ) -> Action:
         """Predict both actions; reset rows clear only their own cache/previous labels, without reseeding."""
-        if not torch.isfinite(torch.tensor(temperature)) or temperature <= 0:
+        if not math.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and positive")
         if features.shape != (2, 186):
             raise ValueError("Combo features must have shape [2,186]")
         features = features.to(device=self.device, dtype=torch.float32)
         if not bool(torch.isfinite(features).all()):
             raise ValueError("Combo features must be finite")
-        mask = self._first.clone()
-        if reset is not None:
-            if reset.shape != (2,):
-                raise ValueError("reset must have shape [2]")
-            mask |= reset.to(device=self.device, dtype=torch.bool)
-        previous = ControllerLabels(
-            buttons=self.previous.buttons.masked_fill(mask, 0),
-            main_stick=self.previous.main_stick.masked_fill(mask, 0),
-        )
+        mask: torch.Tensor | None = None
+        if self._first_pending or reset is not None:
+            mask = self._first.clone()
+            if reset is not None:
+                if reset.shape != (2,):
+                    raise ValueError("reset must have shape [2]")
+                mask |= reset.to(device=self.device, dtype=torch.bool)
+            previous = ControllerLabels(
+                buttons=self.previous.buttons.masked_fill(mask, 0),
+                main_stick=self.previous.main_stick.masked_fill(mask, 0),
+            )
+        else:
+            previous = self.previous
         tree = prepare_input(frame, self.device, batch_size=2)
         with _autocast_context(self.device, self.trunk.config.torch_compute_dtype):
             encoded = self.trunk.encoder(tree, previous)
@@ -210,6 +217,8 @@ class Combo:
                 conditioned, previous, temperature=temperature, generator=self._generator
             )
         self.previous = output.labels
-        self._first.zero_()
+        if self._first_pending:
+            self._first.zero_()
+            self._first_pending = False
         action = self.trunk.codec.decode(output.labels).as_packed_tensor()
         return Action(action, output.labels, {key: value.float() for key, value in output.logits.items()})
